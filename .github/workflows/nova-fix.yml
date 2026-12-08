@@ -1,4 +1,4 @@
-# nova-fix v3 – created by Nova Studio. Repairs videos so they play everywhere and start instantly.
+# nova-fix v4 – created by Nova Studio. Repairs videos so they play everywhere and start instantly.
 name: nova-fix
 run-name: nova-fix ${{ inputs.video_id }}
 on:
@@ -40,7 +40,9 @@ jobs:
       - name: Upload
         run: |
           set -euo pipefail
-          gh release upload "$TAG" "out.mp4#$OUT" --clobber -R "$GITHUB_REPOSITORY"
+          mkdir -p final && mv out.mp4 "final/$OUT"
+          gh release upload "$TAG" "final/$OUT" --clobber -R "$GITHUB_REPOSITORY"
+          gh release delete-asset "$TAG" out.mp4 -y -R "$GITHUB_REPOSITORY" 2>/dev/null || true
           curl -fsS -X POST "$CALLBACK" -H 'Content-Type: application/json' -d "{\"out\":\"$OUT\"}"
       - name: Report failure
         if: failure()
