@@ -1,0 +1,63 @@
+# nova-fix v2 – created by Nova Studio. Repairs videos so they play everywhere and start instantly.
+name: nova-fix
+run-name: nova-fix ${{ inputs.video_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      video_id: { required: true, type: string }
+      tag: { required: true, type: string }
+      sources: { required: true, type: string }
+      out: { required: true, type: string }
+      callback: { required: true, type: string }
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SOURCES: ${{ inputs.sources }}
+      OUT: ${{ inputs.out }}
+      CALLBACK: ${{ inputs.callback }}
+    steps:
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+      - name: Download
+        run: |
+          set -euo pipefail
+          : > in.bin
+          for u in $SOURCES; do curl -fsSL --retry 3 "$u" >> in.bin; done
+          ls -l in.bin
+      - name: Convert
+        run: |
+          set -euo pipefail
+          ACODEC=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 in.bin | head -1 || true)
+          case "$ACODEC" in aac|mp3|"") A="-c:a copy" ;; *) A="-c:a aac -b:a 192k" ;; esac
+          ffmpeg -v error -y -i in.bin -map 0:v:0 -map "0:a:0?" -c:v copy $A -movflags +faststart -f mp4 "out.mp4"
+          ls -l out.mp4
+          mkdir -p extra
+          STEM="${OUT%.*}"
+          n=0
+          while IFS=, read -r idx codec; do
+            case "$codec" in ass|ssa) ext=ass ;; subrip) ext=srt ;; webvtt) ext=vtt ;; *) continue ;; esac
+            n=$((n+1))
+            ffmpeg -v error -y -i in.bin -map "0:$idx" -c copy "extra/$STEM.sub$n.$ext" || true
+          done < <(ffprobe -v error -select_streams s -show_entries stream=index,codec_name -of csv=p=0 in.bin || true)
+          (cd extra && ffmpeg -v error -y -dump_attachment:t "" -i ../in.bin 2>/dev/null || true)
+          find extra -type f ! -iname '*.ass' ! -iname '*.srt' ! -iname '*.vtt' ! -iname '*.ttf' ! -iname '*.otf' -delete
+          # GitHub renames odd characters in file names – use safe names so we can find them again
+          for f in extra/*; do [ -e "$f" ] || continue; b=$(printf '%s' "$(basename "$f")" | tr -c 'A-Za-z0-9._+-' '.' | sed 's/..*/./g; s/^.//'); [ "extra/$b" = "$f" ] || mv "$f" "extra/$b"; done
+          ls -l extra
+      - name: Upload
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" "out.mp4#$OUT" --clobber -R "$GITHUB_REPOSITORY"
+          if [ -n "$(ls -A extra)" ]; then gh release upload "$TAG" extra/* --clobber -R "$GITHUB_REPOSITORY"; fi
+          EXTRA=$(cd extra && ls -1 | jq -R . | jq -sc .)
+          curl -fsS -X POST "$CALLBACK" -H 'Content-Type: application/json' -d "{\"out\":\"$OUT\",\"extra\":$EXTRA}"
+      - name: Report failure
+        if: failure()
+        run: |
+          curl -fsS -X POST "$CALLBACK" -H 'Content-Type: application/json' -d '{"error":"failed"}' || true
