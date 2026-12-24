@@ -1,0 +1,59 @@
+# nova-burn v1 – created by Nova Studio. Burns the subtitles into an episode for the Stremio add-on.
+name: nova-burn
+run-name: nova-burn ${{ inputs.video_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      video_id: { required: true, type: string }
+      tag: { required: true, type: string }
+      sources: { required: true, type: string }
+      subs: { required: false, type: string }
+      out: { required: true, type: string }
+      callback: { required: true, type: string }
+permissions:
+  contents: write
+jobs:
+  burn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SOURCES: ${{ inputs.sources }}
+      SUBS: ${{ inputs.subs }}
+      OUT: ${{ inputs.out }}
+      CALLBACK: ${{ inputs.callback }}
+    steps:
+      - name: Install
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-core > /dev/null
+      - name: Download
+        run: |
+          set -euo pipefail
+          : > in.bin
+          for u in $SOURCES; do curl -fsSL --retry 3 "$u" >> in.bin; done
+          if [ -n "$SUBS" ]; then curl -fsSL --retry 3 "$SUBS" -o subs.ass; fi
+          ls -l
+      - name: Burn
+        run: |
+          set -euo pipefail
+          H=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 in.bin | head -1 | tr -d ', ')
+          SEC=$(ffprobe -v error -show_entries format=duration -of csv=p=0 in.bin | head -1 | cut -d. -f1)
+          case "$SEC" in ""|*[!0-9]*|0) SEC=1500 ;; esac
+          RATE=$((13000000 / SEC)); if [ "$RATE" -gt 5000 ]; then RATE=5000; fi
+          VF="format=yuv420p"
+          if [ "$H" -gt 1080 ]; then VF="scale=-2:1080,$VF"; fi
+          if [ -s subs.ass ]; then VF="$VF,ass=subs.ass"; fi
+          ffmpeg -v error -y -i in.bin -map 0:v:0 -map "0:a:0?" -map_chapters -1 -dn -sn -vf "$VF" \
+            -c:v libx264 -preset veryfast -crf 21 -maxrate "${RATE}k" -bufsize "$((RATE * 2))k" -g 120 -force_key_frames "expr:gte(t,n_forced*10)" \
+            -c:a aac -b:a 160k -ac 2 -f hls -hls_time 10 -hls_playlist_type vod -hls_flags single_file -hls_segment_filename "$OUT" list.m3u8
+          ls -l "$OUT" list.m3u8
+      - name: Upload
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" "$OUT" --clobber -R "$GITHUB_REPOSITORY"
+          python3 -c "import json;print(json.dumps({'playlist':open('list.m3u8').read()}))" > done.json
+          curl -fsS --retry 5 --retry-all-errors -X POST "$CALLBACK" -H 'Content-Type: application/json' --data @done.json
+      - name: Report failure
+        if: failure() || cancelled()
+        run: |
+          curl -fsS -X POST "$CALLBACK" -H 'Content-Type: application/json' -d '{"error":"failed"}' || true
