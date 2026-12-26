@@ -1,4 +1,4 @@
-# nova-fix v4 – created by Nova Studio. Repairs videos so they play everywhere and start instantly.
+# nova-fix v6 – created by Nova Studio. Repairs videos so they play everywhere and start instantly.
 name: nova-fix
 run-name: nova-fix ${{ inputs.video_id }}
 on:
@@ -14,13 +14,12 @@ permissions:
 jobs:
   fix:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 230
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
       SOURCES: ${{ inputs.sources }}
       OUT: ${{ inputs.out }}
-      CALLBACK: ${{ inputs.callback }}
     steps:
       - name: Install ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
@@ -35,7 +34,21 @@ jobs:
           set -euo pipefail
           ACODEC=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 in.bin | head -1 || true)
           case "$ACODEC" in aac|mp3|"") A="-c:a copy" ;; *) A="-c:a aac -b:a 192k" ;; esac
-          ffmpeg -v error -y -i in.bin -map 0:v:0 -map "0:a:0?" -map_chapters -1 -dn -sn -c:v copy $A -movflags +faststart -f mp4 "out.mp4"
+          VCODEC=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 in.bin | head -1 | tr -d ', ')
+          PIX=$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 in.bin | head -1 | tr -d ', ')
+          case "$VCODEC/$PIX" in
+            h264/yuv420p|h264/yuvj420p|av1/*|vp9/*) V="-c:v copy" ;;
+            *)
+              # bitrate limit: at most 6 Mbps, and less for long films so the result stays under GitHub's 2GB
+              SEC=$(ffprobe -v error -show_entries format=duration -of csv=p=0 in.bin | head -1 | cut -d. -f1)
+              case "$SEC" in ""|*[!0-9]*|0) SEC=1500 ;; esac
+              RATE=$((14000000 / SEC)); if [ "$RATE" -gt 6000 ]; then RATE=6000; fi
+              H=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 in.bin | head -1 | tr -d ', ')
+              V="-c:v libx264 -preset veryfast -crf 20 -maxrate ${RATE}k -bufsize $((RATE * 2))k -pix_fmt yuv420p -g 48"
+              if [ "$H" -gt 1080 ]; then V="$V -vf scale=-2:1080"; fi ;;
+          esac
+          echo "picture: $VCODEC/$PIX -> $V"
+          ffmpeg -v error -y -i in.bin -map 0:v:0 -map "0:a:0?" -map_chapters -1 -dn -sn $V $A -movflags +faststart -f mp4 "out.mp4"
           ls -l out.mp4
       - name: Upload
         run: |
@@ -43,8 +56,10 @@ jobs:
           mkdir -p final && mv out.mp4 "final/$OUT"
           gh release upload "$TAG" "final/$OUT" --clobber -R "$GITHUB_REPOSITORY"
           gh release delete-asset "$TAG" out.mp4 -y -R "$GITHUB_REPOSITORY" 2>/dev/null || true
-          curl -fsS -X POST "$CALLBACK" -H 'Content-Type: application/json' -d "{\"out\":\"$OUT\"}"
+          CALLBACK=$(jq -r .inputs.callback "$GITHUB_EVENT_PATH"); echo "::add-mask::$CALLBACK"
+          curl -fsS -X POST "$CALLBACK" -H 'Content-Type: application/json' -d '{"ok":true}'
       - name: Report failure
         if: failure()
         run: |
+          CALLBACK=$(jq -r .inputs.callback "$GITHUB_EVENT_PATH"); echo "::add-mask::$CALLBACK"
           curl -fsS -X POST "$CALLBACK" -H 'Content-Type: application/json' -d '{"error":"failed"}' || true
